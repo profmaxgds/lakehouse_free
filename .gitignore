@@ -1,0 +1,11 @@
+.env
+node_modules/
+dist/
+backend/api/static/
+__pycache__/
+*.egg-info/
+.pytest_cache/
+*.tsbuildinfo
+certs/*.pem
+lakehouse-ca.crt
+spark-warehouse/

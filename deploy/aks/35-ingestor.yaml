@@ -1,0 +1,68 @@
+# Ingestor no AKS: um despachante leve pega a fila e cria UM JOB POR EXECUÇÃO, com a memória e a CPU
+# definidas na tela do conector (aba Execução). Se o Job passar do limite (OOMKilled), a execução
+# volta para a fila e continua do checkpoint.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lakehouse-ingestor
+  namespace: lakehouse
+  annotations:
+    azure.workload.identity/client-id: "<CLIENT_ID_DA_IDENTIDADE>"
+---
+# Permissão mínima: criar/ler/apagar Jobs e ler o motivo do término dos pods, só neste namespace
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: lakehouse-ingestor
+  namespace: lakehouse
+rules:
+  - apiGroups: ["batch"]
+    resources: ["jobs", "jobs/status"]
+    verbs: ["create", "get", "list", "watch", "delete"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: lakehouse-ingestor
+  namespace: lakehouse
+subjects: [{ kind: ServiceAccount, name: lakehouse-ingestor, namespace: lakehouse }]
+roleRef: { kind: Role, name: lakehouse-ingestor, apiGroup: rbac.authorization.k8s.io }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ingestor
+  namespace: lakehouse
+spec:
+  replicas: 1   # pode subir para 2 (alta disponibilidade): a fila não entrega a mesma execução a dois
+  selector: { matchLabels: { app: ingestor } }
+  template:
+    metadata:
+      labels: { app: ingestor, azure.workload.identity/use: "true" }
+    spec:
+      serviceAccountName: lakehouse-ingestor
+      terminationGracePeriodSeconds: 60
+      containers:
+        - name: despachante
+          image: <ACR>.azurecr.io/lakehouse/ingestor:1.0.0
+          envFrom: [{ secretRef: { name: lakehouse-env } }]
+          env:
+            - { name: LAKE_ENV, value: "prod" }
+            - { name: LAKE_SPARK_MODE, value: "connect" }
+            - { name: LAKE_SPARK_REMOTE, value: "sc://spark-connect:15002" }
+            - { name: LAKE_INGEST_LAUNCHER, value: "k8s" }
+            - { name: LAKE_INGEST_SLOTS, value: "20" }          # Jobs simultâneos no cluster
+            - { name: LAKE_INGEST_IMAGE, value: "<ACR>.azurecr.io/lakehouse/ingestor:1.0.0" }
+            - { name: LAKE_INGEST_NAMESPACE, value: "lakehouse" }
+            - { name: LAKE_INGEST_SERVICE_ACCOUNT, value: "lakehouse" }   # identidade dos Jobs (ADLS, Key Vault)
+            - { name: LAKE_INGEST_ENV_SECRET, value: "lakehouse-env" }
+          resources:
+            requests: { cpu: "100m", memory: "256Mi" }
+            limits: { memory: "512Mi" }
+          volumeMounts: [{ name: kv, mountPath: /mnt/kv, readOnly: true }]
+      volumes:
+        - name: kv
+          csi: { driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: { secretProviderClass: lakehouse-kv } }

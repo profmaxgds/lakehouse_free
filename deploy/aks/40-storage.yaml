@@ -1,0 +1,10 @@
+# Azure Files para notebooks (compartilhado entre JupyterHub e Dagster)
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: notebooks-azurefile
+  namespace: lakehouse
+spec:
+  accessModes: [ReadWriteMany]
+  storageClassName: azurefile-csi-premium
+  resources: { requests: { storage: 100Gi } }

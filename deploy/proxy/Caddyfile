@@ -1,0 +1,17 @@
+# Proxy HTTPS local (./iniciar.sh endereco <nome>). Certificado emitido por uma autoridade local do Caddy:
+# o script exporta essa autoridade para lakehouse-ca.crt, que pode ser marcada como confiável no sistema.
+{
+	admin off
+}
+
+{$LAKE_HOSTNAME} {
+	tls internal
+	encode gzip
+	reverse_proxy frontend:8080
+}
+
+# Notebooks (JupyterHub) na porta 8443 do mesmo nome
+{$LAKE_HOSTNAME}:8443 {
+	tls internal
+	reverse_proxy jupyterhub:8000
+}

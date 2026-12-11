@@ -1,0 +1,99 @@
+# Backend: API (FastAPI + lakecore). Só o frontend (gateway) e os serviços internos falam com ela.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: api
+  namespace: lakehouse
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: api } }
+  template:
+    metadata:
+      labels: { app: api, azure.workload.identity/use: "true" }
+    spec:
+      serviceAccountName: lakehouse
+      containers:
+        - name: api
+          image: <ACR>.azurecr.io/lakehouse/api:1.0.0
+          ports: [{ containerPort: 8080 }]
+          envFrom: [{ secretRef: { name: lakehouse-env } }]
+          env:
+            - { name: LAKE_ENV, value: "prod" }
+            - { name: LAKE_SPARK_MODE, value: "connect" }
+            - { name: LAKE_SPARK_REMOTE, value: "sc://spark-connect:15002" }
+            - { name: LAKE_PUBLIC_URL, value: "https://lakehouse.<SEU-DOMINIO>" }
+            - { name: LAKE_JUPYTERHUB_URL, value: "https://lakehouse.<SEU-DOMINIO>" }
+            # o Ingress acrescenta X-Forwarded-For: 1 proxy confiável para a auditoria gravar o IP real
+            - { name: LAKE_TRUSTED_PROXIES, value: "1" }
+            # o gateway (frontend) informa em X-Real-IP quem o chamou e repassa o X-Forwarded-For do Ingress
+            - { name: LAKE_BEHIND_GATEWAY, value: "true" }
+          readinessProbe: { httpGet: { path: /api/health, port: 8080 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: "500m", memory: "1Gi" }
+            limits: { memory: "2Gi" }
+          volumeMounts: [{ name: kv, mountPath: /mnt/kv, readOnly: true }]
+      volumes:
+        - name: kv
+          csi: { driver: secrets-store.csi.k8s.io, readOnly: true, volumeAttributes: { secretProviderClass: lakehouse-kv } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: api
+  namespace: lakehouse
+spec:
+  selector: { app: api }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+# Frontend: telas compiladas + gateway Nginx (páginas e /api → Service "api")
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: frontend
+  namespace: lakehouse
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: frontend } }
+  template:
+    metadata:
+      labels: { app: frontend }
+    spec:
+      containers:
+        - name: frontend
+          image: <ACR>.azurecr.io/lakehouse/frontend:1.0.0
+          ports: [{ containerPort: 8080 }]
+          env:
+            - { name: LAKE_API_UPSTREAM, value: "api:8080" }
+          readinessProbe: { httpGet: { path: /healthz, port: 8080 }, periodSeconds: 10 }
+          resources:
+            requests: { cpu: "100m", memory: "64Mi" }
+            limits: { memory: "256Mi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: lakehouse
+spec:
+  selector: { app: frontend }
+  ports: [{ port: 8080, targetPort: 8080 }]
+---
+# Mesmo domínio para plataforma e JupyterHub (/hub) => o iframe dos notebooks é same-origin
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: lakehouse
+  namespace: lakehouse
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-body-size: "600m"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls: [{ hosts: ["lakehouse.<SEU-DOMINIO>"], secretName: lakehouse-tls }]
+  rules:
+    - host: lakehouse.<SEU-DOMINIO>
+      http:
+        paths:
+          - { path: /hub, pathType: Prefix, backend: { service: { name: proxy-public, port: { number: 80 } } } }
+          - { path: /user, pathType: Prefix, backend: { service: { name: proxy-public, port: { number: 80 } } } }
+          - { path: /, pathType: Prefix, backend: { service: { name: frontend, port: { number: 8080 } } } }

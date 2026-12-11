@@ -1,0 +1,37 @@
+# helm repo add jupyterhub https://hub.jupyter.org/helm-chart/
+# helm upgrade --install jhub jupyterhub/jupyterhub -n lakehouse -f jupyterhub-values.yaml
+hub:
+  baseUrl: /
+  extraEnv:
+    LAKE_PUBLIC_URL: "https://lakehouse.<SEU-DOMINIO>"
+    LAKE_API_URL: "http://api:8080"
+    SPARK_REMOTE: "sc://spark-connect:15002"
+    LAKE_FRAME_ANCESTORS: "'self'"
+    LAKE_JWT_SECRET: { valueFrom: { secretKeyRef: { name: lakehouse-env, key: LAKE_JWT_SECRET } } }
+  extraConfig:
+    lake: |
+      # Reaproveita o autenticador da plataforma (mesmo código do docker compose)
+      exec(open('/usr/local/etc/jupyterhub/lake/jupyterhub_config.py').read().split('c = get_config()')[0])
+      c.JupyterHub.authenticator_class = LakeAuthenticator
+      c.KubeSpawner.pre_spawn_hook = pre_spawn_hook
+  extraVolumes:
+    - { name: lake-cfg, configMap: { name: jupyterhub-lake-config } }
+  extraVolumeMounts:
+    - { name: lake-cfg, mountPath: /usr/local/etc/jupyterhub/lake }
+singleuser:
+  image: { name: <ACR>.azurecr.io/lakehouse/jupyterhub, tag: "1.0.0" }
+  cmd: jupyterhub-singleuser
+  defaultUrl: /lab
+  extraLabels: { azure.workload.identity/use: "true" }
+  serviceAccountName: lakehouse
+  storage:
+    type: static
+    static: { pvcName: notebooks-azurefile, subPath: "{username}" }
+  cpu: { guarantee: 0.5, limit: 2 }
+  memory: { guarantee: 1G, limit: 4G }
+cull:
+  enabled: true
+  timeout: 1800
+proxy:
+  service: { type: ClusterIP }
+# kubectl create configmap jupyterhub-lake-config -n lakehouse --from-file=../../backend/jupyterhub/jupyterhub_config.py

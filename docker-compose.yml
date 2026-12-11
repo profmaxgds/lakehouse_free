@@ -1,0 +1,197 @@
+# Ambiente completo para rodar no Mac (OrbStack / Docker Desktop):  docker compose up -d --build
+# Plataforma: http://localhost:8080   Dagster: http://localhost:3000   Spark UI: http://localhost:8081
+name: lakehouse
+
+x-lake-env: &lake-env
+  LAKE_DATABASE_URL: postgresql+psycopg://lake:${POSTGRES_PASSWORD:-lake}@postgres:5432/lake
+  LAKE_JWT_SECRET: ${LAKE_JWT_SECRET:?defina LAKE_JWT_SECRET no .env}
+  LAKE_MASTER_KEY: ${LAKE_MASTER_KEY:?defina LAKE_MASTER_KEY no .env}
+  LAKE_ADMIN_USER: ${LAKE_ADMIN_USER:-admin}
+  LAKE_ADMIN_PASSWORD: ${LAKE_ADMIN_PASSWORD:-Admin@12345}
+  LAKE_SPARK_MODE: connect
+  LAKE_SPARK_REMOTE: sc://spark-connect:15002
+  LAKE_TABLE_FORMAT: delta
+  LAKE_ENV: ${LAKE_ENV:-dev}
+  LAKE_PUBLIC_URL: ${LAKE_PUBLIC_URL:-http://localhost:8080}
+  LAKE_JUPYTERHUB_URL: ${LAKE_JUPYTERHUB_URL:-http://localhost:8000}
+  LAKE_TZ: America/Sao_Paulo
+  # Azure (opcional no dev): Service Principal para Key Vault/ADLS via DefaultAzureCredential
+  AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+  AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+  AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+
+x-spark: &spark
+  build:
+    context: ./backend/spark
+    args:
+      ACCELERATOR: ${LAKE_ACCELERATOR_BUILD:-none}      # none | comet | gluten (experimental)
+      GLUTEN_JAR_URL: ${LAKE_GLUTEN_JAR_URL:-}
+  image: lakehouse/spark:4.0.1
+  environment:
+    SPARK_MASTER_URL: spark://spark-master:7077
+    LAKE_ADLS_ACCOUNT: ${LAKE_ADLS_ACCOUNT:-}
+    LAKE_ADLS_PROVIDER: ${LAKE_ADLS_PROVIDER:-org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider}
+    AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+    AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+    AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+  volumes:
+    - lake:/data/lake
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: lake
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lake}
+      POSTGRES_DB: lake
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U lake"]
+      interval: 5s
+      retries: 20
+    ports: ["5432:5432"]
+
+  spark-master:
+    <<: *spark
+    command: ["master"]
+    ports: ["8081:8081"]
+
+  spark-worker:
+    <<: *spark
+    command: ["worker"]
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_WORKER_CORES: ${SPARK_WORKER_CORES:-2}
+      SPARK_WORKER_MEMORY: ${SPARK_WORKER_MEMORY:-4g}
+      LAKE_ADLS_ACCOUNT: ${LAKE_ADLS_ACCOUNT:-}
+      LAKE_ADLS_PROVIDER: ${LAKE_ADLS_PROVIDER:-org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+      LAKE_ACCELERATOR: ${LAKE_ACCELERATOR:-}
+    depends_on: [spark-master]
+    deploy:
+      replicas: ${SPARK_WORKERS:-2}
+
+  spark-connect:
+    <<: *spark
+    command: ["connect"]
+    environment:
+      SPARK_MASTER_URL: spark://spark-master:7077
+      SPARK_DRIVER_MEMORY: 2g
+      SPARK_EXECUTOR_MEMORY: 3g
+      LAKE_ADLS_ACCOUNT: ${LAKE_ADLS_ACCOUNT:-}
+      LAKE_ADLS_PROVIDER: ${LAKE_ADLS_PROVIDER:-org.apache.hadoop.fs.azurebfs.oauth2.ClientCredsTokenProvider}
+      AZURE_TENANT_ID: ${AZURE_TENANT_ID:-}
+      AZURE_CLIENT_ID: ${AZURE_CLIENT_ID:-}
+      AZURE_CLIENT_SECRET: ${AZURE_CLIENT_SECRET:-}
+      LAKE_ACCELERATOR: ${LAKE_ACCELERATOR:-}
+    depends_on: [spark-master, spark-worker]
+    ports: ["15002:15002", "4040:4040"]
+
+  # ---------------------------------------------------------------- backend
+  api:
+    build: { context: ./backend, dockerfile: api/Dockerfile }
+    image: lakehouse/api:1.0.0
+    environment:
+      <<: *lake-env
+      LAKE_CORS_ORIGINS: http://localhost:5173
+      LAKE_TRUSTED_PROXIES: ${LAKE_TRUSTED_PROXIES:-0}
+      LAKE_BEHIND_GATEWAY: "true"          # só o gateway (frontend) fala com a API
+      LAKE_HUB_API_TOKEN: ${LAKE_HUB_API_TOKEN:-}
+      LAKE_JUPYTERHUB_INTERNAL_URL: http://jupyterhub:8000
+    volumes:
+      - lake:/data/lake   # usado só para limpar os dados de exemplo locais
+    depends_on:
+      postgres: { condition: service_healthy }
+      spark-connect: { condition: service_started }
+    # sem porta publicada: o acesso é pelo gateway (serviço frontend)
+
+  # ---------------------------------------------------------------- frontend (telas + gateway)
+  frontend:
+    build: { context: ./frontend }
+    image: lakehouse/frontend:1.0.0
+    environment:
+      LAKE_API_UPSTREAM: api:8080
+    depends_on: [api]
+    # com o proxy HTTPS ligado (./iniciar.sh endereco), a porta direta só aceita conexões desta máquina
+    ports: ["${LAKE_HTTP_BIND:-0.0.0.0}:8080:8080"]
+
+  dagster-webserver:
+    build: { context: ./backend, dockerfile: orchestrator/Dockerfile }
+    image: lakehouse/orchestrator:1.0.0
+    environment: &dagster-env
+      <<: *lake-env
+      DAGSTER_PG_HOST: postgres
+      DAGSTER_PG_USER: lake
+      DAGSTER_PG_PASSWORD: ${POSTGRES_PASSWORD:-lake}
+      DAGSTER_PG_DB: dagster
+      LAKE_API_URL: http://api:8080
+      SPARK_REMOTE: sc://spark-connect:15002
+      LAKE_NOTEBOOK_ROOT: /srv/notebooks
+    volumes: [notebooks:/srv/notebooks]
+    depends_on:
+      postgres: { condition: service_healthy }
+      api: { condition: service_started }
+    ports: ["3000:3000"]
+
+  dagster-daemon:
+    image: lakehouse/orchestrator:1.0.0
+    command: ["dagster-daemon", "run", "-w", "workspace.yaml"]
+    environment: *dagster-env
+    volumes: [notebooks:/srv/notebooks]
+    depends_on: [dagster-webserver]
+
+  # ---------------------------------------------------------------- ingestor (extratores retomáveis)
+  ingestor:
+    build: { context: ./backend, dockerfile: ingestor/Dockerfile }
+    image: lakehouse/ingestor:1.0.0
+    environment:
+      <<: *lake-env
+      LAKE_INGEST_SLOTS: ${LAKE_INGEST_SLOTS:-4}          # execuções ao mesmo tempo neste contêiner
+      LAKE_INGEST_MEMORY_MB: ${LAKE_INGEST_MEMORY_MB:-6144}
+      LAKE_INGEST_LAUNCHER: process                        # um processo filho por execução
+    volumes:
+      - lake:/data/lake   # zona de pouso no storage local (o Spark lê do mesmo volume)
+    stop_grace_period: 10m  # ao parar, termina as execuções em andamento
+    depends_on:
+      postgres: { condition: service_healthy }
+      spark-connect: { condition: service_started }
+    # para mais vazão: docker compose up -d --scale ingestor=3 (a fila não entrega a mesma execução a dois)
+
+  jupyterhub:
+    build: { context: ./backend, dockerfile: jupyterhub/Dockerfile }
+    image: lakehouse/jupyterhub:1.0.0
+    environment:
+      LAKE_JWT_SECRET: ${LAKE_JWT_SECRET}
+      LAKE_PUBLIC_URL: ${LAKE_PUBLIC_URL:-http://localhost:8080}
+      LAKE_HUB_API_TOKEN: ${LAKE_HUB_API_TOKEN:-}
+      LAKE_API_URL: http://api:8080
+      SPARK_REMOTE: sc://spark-connect:15002
+      LAKE_NOTEBOOK_ROOT: /srv/notebooks
+    volumes: [notebooks:/srv/notebooks, hubdata:/srv/jupyterhub/data]
+    user: "1000:1000"
+    depends_on: [api]
+    ports: ["${LAKE_HTTP_BIND:-0.0.0.0}:8000:8000"]
+
+  # Proxy HTTPS opcional: ligado por "./iniciar.sh endereco <nome>" (perfil https)
+  proxy:
+    image: caddy:2.8-alpine
+    profiles: ["https"]
+    environment:
+      LAKE_HOSTNAME: ${LAKE_HOSTNAME:-lakehouse.test}
+    volumes:
+      - ./deploy/proxy/${LAKE_PROXY_CONF:-Caddyfile}:/etc/caddy/Caddyfile:ro
+      - ./certs:/certs:ro
+      - caddydata:/data
+    depends_on: [frontend, jupyterhub]
+    ports: ["80:80", "443:443", "8443:8443"]
+
+volumes:
+  pgdata:
+  lake:
+  notebooks:
+  hubdata:
+  caddydata:

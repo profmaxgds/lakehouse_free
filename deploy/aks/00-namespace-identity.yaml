@@ -1,0 +1,55 @@
+# Namespace + identidades (Azure Workload Identity).
+# Pré-requisitos no Azure (uma vez):
+#   az aks update -g <rg> -n <aks> --enable-oidc-issuer --enable-workload-identity
+#   az identity create -g <rg> -n id-lakehouse
+#   Funções da identidade: "Storage Blob Data Contributor" no contêiner do ADLS e
+#                          "Key Vault Secrets Officer" (ou "User" se só leitura) no Key Vault
+#   az identity federated-credential create --name lakehouse-sa --identity-name id-lakehouse -g <rg> \
+#     --issuer $(az aks show -g <rg> -n <aks> --query oidcIssuerProfile.issuerUrl -o tsv) \
+#     --subject system:serviceaccount:lakehouse:lakehouse
+#   (repita o federated-credential para system:serviceaccount:lakehouse:spark)
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: lakehouse
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: lakehouse
+  namespace: lakehouse
+  annotations:
+    azure.workload.identity/client-id: "<CLIENT_ID_DA_IDENTIDADE>"
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: spark
+  namespace: lakehouse
+  annotations:
+    azure.workload.identity/client-id: "<CLIENT_ID_DA_IDENTIDADE>"
+---
+# O servidor Spark Connect cria e remove os pods executores sob demanda
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: spark-driver
+  namespace: lakehouse
+rules:
+  - apiGroups: [""]
+    resources: ["pods", "services", "configmaps", "persistentvolumeclaims"]
+    verbs: ["create", "get", "list", "watch", "delete", "deletecollection", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: spark-driver
+  namespace: lakehouse
+subjects:
+  - kind: ServiceAccount
+    name: spark
+    namespace: lakehouse
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: spark-driver

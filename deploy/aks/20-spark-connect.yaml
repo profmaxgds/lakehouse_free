@@ -1,0 +1,59 @@
+# Spark Connect no AKS: o driver roda neste pod e os executores são pods criados sob demanda
+# (alocação dinâmica). Notebooks, editor SQL, painéis e conectores conectam em sc://spark-connect:15002.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: spark-connect
+  namespace: lakehouse
+spec:
+  replicas: 1
+  selector: { matchLabels: { app: spark-connect } }
+  template:
+    metadata:
+      labels: { app: spark-connect, azure.workload.identity/use: "true" }
+    spec:
+      serviceAccountName: spark
+      containers:
+        - name: connect
+          image: <ACR>.azurecr.io/lakehouse/spark:4.0.1
+          args: ["connect"]
+          ports: [{ containerPort: 15002 }, { containerPort: 4040 }, { containerPort: 7078 }]
+          env:
+            - { name: POD_IP, valueFrom: { fieldRef: { fieldPath: status.podIP } } }
+            - { name: SPARK_DRIVER_HOST, value: "$(POD_IP)" }
+            - { name: SPARK_MASTER_URL, value: "k8s://https://kubernetes.default.svc:443" }
+            - { name: SPARK_DRIVER_MEMORY, value: "6g" }
+            - { name: SPARK_EXECUTOR_MEMORY, value: "8g" }
+            - { name: LAKE_ADLS_ACCOUNT, value: "<CONTA_ADLS>" }
+            - { name: LAKE_ADLS_PROVIDER, value: "org.apache.hadoop.fs.azurebfs.oauth2.WorkloadIdentityTokenProvider" }
+            - name: SPARK_CONNECT_EXTRA_ARGS
+              value: >-
+                --conf spark.kubernetes.namespace=lakehouse
+                --conf spark.kubernetes.container.image=<ACR>.azurecr.io/lakehouse/spark:4.0.1
+                --conf spark.kubernetes.authenticate.driver.serviceAccountName=spark
+                --conf spark.kubernetes.executor.label.azure.workload.identity/use=true
+                --conf spark.kubernetes.executor.podNamePrefix=lake-exec
+                --conf spark.driver.port=7078
+                --conf spark.executor.cores=4
+                --conf spark.dynamicAllocation.enabled=true
+                --conf spark.dynamicAllocation.shuffleTracking.enabled=true
+                --conf spark.dynamicAllocation.minExecutors=1
+                --conf spark.dynamicAllocation.maxExecutors=20
+                --conf spark.dynamicAllocation.executorIdleTimeout=120s
+                --conf spark.kubernetes.executor.deleteOnTermination=true
+                --conf spark.kubernetes.local.dirs.tmpfs=false
+          resources:
+            requests: { cpu: "2", memory: "8Gi" }
+            limits: { memory: "10Gi" }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: spark-connect
+  namespace: lakehouse
+spec:
+  selector: { app: spark-connect }
+  ports:
+    - { name: grpc, port: 15002, targetPort: 15002 }
+    - { name: driver, port: 7078, targetPort: 7078 }
+    - { name: ui, port: 4040, targetPort: 4040 }

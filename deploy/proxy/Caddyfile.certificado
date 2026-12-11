@@ -1,0 +1,15 @@
+# Mesmo proxy, usando o certificado da empresa: coloque certs/certificado.pem (cadeia completa) e certs/chave.pem.
+{
+	admin off
+}
+
+{$LAKE_HOSTNAME} {
+	tls /certs/certificado.pem /certs/chave.pem
+	encode gzip
+	reverse_proxy frontend:8080
+}
+
+{$LAKE_HOSTNAME}:8443 {
+	tls /certs/certificado.pem /certs/chave.pem
+	reverse_proxy jupyterhub:8000
+}

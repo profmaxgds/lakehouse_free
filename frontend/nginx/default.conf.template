@@ -1,0 +1,102 @@
+# Gateway da plataforma. ${LAKE_API_UPSTREAM} é preenchido na subida do contêiner (envsubst da imagem oficial).
+
+# Atrás de outro proxy HTTPS (Caddy, Ingress, balanceador), mantém o protocolo original
+map $http_x_forwarded_proto $lake_proto {
+    default $http_x_forwarded_proto;
+    ""      $scheme;
+}
+
+upstream lake_api {
+    server ${LAKE_API_UPSTREAM};
+    keepalive 16;
+}
+
+server {
+    listen 8080;
+    server_tokens off;
+    root /usr/share/nginx/html;
+
+    client_max_body_size 600m;          # envio de arquivos aos volumes (até 512 MB pela tela)
+
+    location = /healthz {
+        access_log off;
+        default_type text/plain;
+        return 200 "ok";
+    }
+
+    # ---------------------------------------------------------------- API
+    location /api/ {
+        proxy_pass http://lake_api;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $lake_proto;
+        # IP de quem chamou o gateway; o X-Forwarded-For de proxies anteriores segue sem alteração
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_read_timeout 3600s;       # consultas longas e exportações
+        proxy_send_timeout 3600s;
+        proxy_buffering off;            # downloads e respostas grandes em fluxo
+        proxy_request_buffering off;    # envio de arquivos em fluxo
+    }
+
+    # ---------------------------------------------------------------- páginas
+    # Os cabeçalhos de segurança das páginas (CSP, que depende do endereço usado e da URL dos notebooks,
+    # e HSTS) vêm da API, a mesma regra das respostas /api. A API também diz se deve redirecionar para HTTPS.
+    location = /_lake_page_headers {
+        internal;
+        proxy_pass http://lake_api/api/public/page-headers;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_pass_request_body off;
+        proxy_set_header Content-Length "";
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Forwarded-Proto $lake_proto;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $http_x_forwarded_for;
+        proxy_set_header X-Original-URI $request_uri;
+    }
+
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+        try_files $uri =404;
+    }
+
+    location / {
+        auth_request /_lake_page_headers;
+        auth_request_set $lake_csp $upstream_http_content_security_policy;
+        auth_request_set $lake_hsts $upstream_http_strict_transport_security;
+        auth_request_set $lake_redirect $upstream_http_x_lake_redirect;
+        error_page 403 = @lake_denied;
+        # (error_page dentro de um location anula o do servidor: repete aqui o da API fora do ar)
+        error_page 500 502 503 504 /indisponivel.html;
+
+        add_header Content-Security-Policy $lake_csp always;
+        add_header Strict-Transport-Security $lake_hsts always;
+        add_header X-Frame-Options "DENY" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Referrer-Policy "strict-origin-when-cross-origin" always;
+        add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=(), usb=()" always;
+        add_header Cross-Origin-Opener-Policy "same-origin" always;
+        add_header Cross-Origin-Resource-Policy "same-origin" always;
+        add_header Cache-Control "no-cache" always;
+        try_files $uri /index.html;
+    }
+
+    # 403 da checagem: redirecionar para HTTPS ou recusar um endereço não autorizado
+    location @lake_denied {
+        if ($lake_redirect) {
+            return 308 $lake_redirect;
+        }
+        default_type text/plain;
+        return 421 "endereço não autorizado para esta plataforma";
+    }
+
+    error_page 500 502 503 504 /indisponivel.html;
+    location = /indisponivel.html {
+        internal;
+        add_header Cache-Control "no-store" always;
+    }
+}

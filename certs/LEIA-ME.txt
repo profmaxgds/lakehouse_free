@@ -1,0 +1,1 @@
+Coloque aqui certificado.pem e chave.pem para usar o certificado da empresa no proxy HTTPS local.
